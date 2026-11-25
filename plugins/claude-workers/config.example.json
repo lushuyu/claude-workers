@@ -6,6 +6,7 @@
     "opencode": { "model": "soclaas/x-test-2" },
     "my-agent": { "type": "acp", "command": "my-agent", "args": ["acp"], "env": {}, "model": "provider/model", "options": {} },
     "t3": { "type": "t3", "ssh": "my-server", "provider": "codex", "model": "gpt-5.5" },
+    "orca": { "type": "orca", "agent": "codex", "model": "gpt-5.5", "effort": "high" },
     "cursor": { "disabled": true }
   }
 }

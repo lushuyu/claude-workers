@@ -60,7 +60,7 @@ import zlib from 'node:zlib';
 import { AcpAgent } from './acp.mjs';
 import { CodexServer, usageLine } from './codex.mjs';
 
-const VERSION = '0.8.2';
+const VERSION = '0.9.0';
 // Names from before the rename (DSH_MCP_*, ~/.dsh-mcp, ~/.cursor/dsh-mcp) keep working.
 for (const [k, v] of Object.entries(process.env)) if (k.startsWith('DSH_MCP_')) process.env[`CLAUDE_WORKERS_${k.slice(8)}`] ??= v;
 const legacyDir = (now, old) => (!fs.existsSync(now) && fs.existsSync(old) ? old : now);
@@ -738,7 +738,8 @@ function afterCursorJob(job) {
 // subscription login, "claude" for the rest.
 // A harness with no "model" uses whatever model the harness itself defaults to.
 //       "t3":       { "type": "t3", "ssh": "my-server", "provider": "codex", "model": "gpt-5.5" }
-// Types: t3 (a T3 Code server's threads through its `t3 thread` CLI, here or over SSH), dsh (DeepSeek Harness: acp | web | headless runners), acp (any ACP agent on stdio),
+//       "orca":     { "type": "orca", "agent": "codex", "model": "gpt-5.5", "effort": "high" }
+// Types: orca (an agent in an Orca app terminal, scripted through the `orca` CLI), t3 (a T3 Code server's threads through its `t3 thread` CLI, here or over SSH), dsh (DeepSeek Harness: acp | web | headless runners), acp (any ACP agent on stdio),
 // codex (the Codex app-server), cursor (the Cursor CLI). The four built-ins below need no entry.
 let configCache = { mtime: -1, value: {} };
 function loadConfig() {
@@ -815,6 +816,7 @@ function harnessMissing(h) {
   if (h.type === 'cursor') return cursorCommand() ? null : 'the Cursor CLI is not installed on this host';
   if (h.type === 'dsh') return null;
   if (h.type === 't3') return h.ssh || t3Local(h) ? null : '`t3` is not installed on this host (set "ssh" or "command" for this harness)';
+  if (h.type === 'orca') return orcaLocal(h) ? null : 'the Orca CLI (`orca`) is not installed on this host (set "command" for this harness)';
   return launchSpec(h) ? null : `\`${h.command ?? 'codex'}\` is not installed on this host`;
 }
 
@@ -1110,6 +1112,222 @@ async function startT3Job(name, h, { task, cwd, session_id, model }, why) {
   return job;
 }
 
+// ---------------------------------------------------------------- Orca runner
+// An agent (claude, codex, opencode, cursor, antigravity, ...) that the Orca desktop app runs in one
+// of its terminals, scripted through Orca's CLI. By default it runs in the existing checkout at
+// cwd (`orca agent launch`), so its changes land where the caller reviews them; "worktree": true
+// gives each task a fresh Orca worktree instead (`orca worktree create`), and the report names that
+// checkout and branch. Progress: `orca worktree ps` (the agent's state, its current tool, its
+// terminal) and `orca agent read` (its transcript: messages and tool executions). A follow-up is
+// typed into the same terminal (`orca terminal send --enter`); cancel sends an interrupt.
+// "environment" runs every command against a saved paired Orca server; cwd is then a path there.
+// The session id is the agent's Orca session id, as `orca_session_id:<uuid>`: it outlives the
+// terminal and an app restart, and `orca worktree ps` lists it beside the live terminal handle
+// (and pane) of each agent, so either resolves to the other. Until the agent first reports to
+// Orca, its terminal handle (term_...) stands in; both continue the same agent.
+function orcaLocal(h) {
+  const exe = (p) => { if (!p) return null; const x = p.replace(/\.(cmd|bat)$/i, '.exe'); return x !== p && fs.existsSync(x) ? x : p; };
+  if (h.command) return exe(onPath(h.command.startsWith('~/') ? path.join(os.homedir(), h.command.slice(2)) : h.command));
+  const dflt = isWin ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : null;
+  return exe(onPath('orca')) ?? (dflt && fs.existsSync(dflt) ? dflt : null);
+}
+function orcaExec(h, args, ms = 60000) {
+  const cmd = orcaLocal(h) ?? 'orca';
+  const argv = [...(h.args ?? []), ...args, ...(h.environment ? ['--environment', h.environment] : []), '--json'];
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(cmd, argv, { env: { ...process.env, ...(h.env ?? {}) }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: isWin && /\.(cmd|bat)$/i.test(cmd) }); } catch (e) { return resolve({ ok: false, code: -1, out: '', err: e.message, j: null }); }
+    let out = '', err = '';
+    const t = setTimeout(() => child.kill(), ms);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
+    child.on('error', (e) => { clearTimeout(t); resolve({ ok: false, code: -1, out, err: e.message, j: null }); });
+    child.on('close', (code) => { clearTimeout(t); let j = null; try { j = JSON.parse(out.trim()); } catch {} resolve({ ok: code === 0 && !!j && j.ok !== false, code, out, err, j, r: j?.result }); });
+  });
+}
+const orcaSaid = (r) => (r.j?.error ? [r.j.error.message, ...(r.j.error.data?.nextSteps ?? []).slice(0, 2)].join(': ')
+  : (r.err.trim() || r.out.trim() || `exit ${r.code}`).split('\n').slice(-4).join(' | ')).slice(0, 600);
+// Paths as Orca prints them (forward slashes; a Windows drive path compares case-insensitively).
+const orcaPath = (p) => { const s = String(p).replace(/\\/g, '/').replace(/(.)\/+$/, '$1'); return /^[a-z]:/i.test(s) ? s.toLowerCase() : s; };
+const sameText = (a, b) => String(a ?? '').replace(/\s+/g, ' ').trim() === String(b ?? '').replace(/\s+/g, ' ').trim();
+// The Orca workspace for cwd: the one at cwd, else the git checkout Orca knows that contains it (a
+// folder workspace only counts at cwd itself, so a registered home folder does not take in every
+// project under it), else cwd registered as a new Orca repo ("addProject": false refuses that).
+async function orcaWorkspace(h, cwd, job) {
+  const find = async () => {
+    const [w, rp] = await Promise.all([orcaExec(h, ['worktree', 'list', '--limit', '1000']), orcaExec(h, ['repo', 'list'])]);
+    if (!w.ok || !rp.ok) return { error: `Orca: ${orcaSaid(w.ok ? rp : w)}` };
+    const folders = new Set((rp.r?.repos ?? []).filter((r) => r.kind === 'folder').map((r) => r.id)), c = orcaPath(cwd);
+    const all = (w.r?.worktrees ?? []).filter((x) => !x.isArchived);
+    return { ws: all.find((x) => orcaPath(x.path) === c)
+      ?? all.filter((x) => !folders.has(x.repoId) && (c + '/').startsWith(orcaPath(x.path) + '/')).sort((a, b) => b.path.length - a.path.length)[0] };
+  };
+  let f = await find();
+  if (f.error || f.ws) return f;
+  if (h.addProject === false) return { error: `Orca has no workspace at ${cwd} ("addProject" is false for this harness)` };
+  const kind = h.kind ?? (!h.environment && !fs.existsSync(path.join(cwd, '.git')) ? 'folder' : null);
+  let a = await orcaExec(h, ['repo', 'add', '--path', cwd, ...(kind ? ['--kind', kind] : [])]);
+  if (!a.ok && !kind) a = await orcaExec(h, ['repo', 'add', '--path', cwd, '--kind', 'folder']);
+  if (!a.ok) return { error: `Orca has no workspace at ${cwd}, and adding it failed: ${orcaSaid(a)}` };
+  job.notes.push(`added ${cwd} to Orca as a ${a.r?.repo?.kind ?? kind ?? 'git'} repo`);
+  f = await find();
+  return f.ws || f.error ? f : { error: `added ${cwd} to Orca, but no workspace for it is listed` };
+}
+const orcaTool = (a) => (a.toolName ? `${a.toolName}${a.toolInput ? `: ${String(a.toolInput).replace(/\s+/g, ' ').slice(0, 200)}` : ''}` : null);
+// One agent among `orca worktree ps`'s: by session id, terminal handle or pane.
+function orcaAgent(ps, o) {
+  for (const w of ps?.worktrees ?? []) for (const a of w.agents ?? []) {
+    if ((o.uuid && a.orcaSessionId === o.uuid) || (o.handle && a.address === o.handle) || (o.paneKey && a.paneKey === o.paneKey)) return { a, w };
+  }
+  return null;
+}
+async function startOrcaJob(name, h, { task, cwd, session_id, model }, why) {
+  const job = newJob('orca', cwd, task);
+  const o = { host: h.environment ? `Orca environment ${h.environment}` : 'this host\'s Orca app', agent: h.agent ?? null, handle: null, paneKey: null, uuid: null, state: null, worktree: null, created: false, unanchored: 0 };
+  Object.assign(job, { harness: name, harnessType: 'orca', routing: why, orca: o, notes: [] });
+  const fail = (msg) => { finish(job, 'failed', msg); return job; };
+  // The runtime: reachable, or (on this host) the app launched by `orca open`.
+  const st = await orcaExec(h, ['status']);
+  if (!st.r?.runtime?.reachable) {
+    if (h.environment || h.open === false) return fail(`the Orca runtime is not reachable${h.environment ? ` on ${h.environment}` : ''}: ${st.ok ? st.r?.runtime?.state ?? 'not running' : orcaSaid(st)}`);
+    const op = await orcaExec(h, ['open'], 180000);
+    if (!op.ok) return fail(`the Orca app is not running, and \`orca open\` failed: ${orcaSaid(op)}`);
+    job.notes.push('started the Orca app');
+  }
+  let baseline = null;
+  if (session_id) {
+    // Continue: type the task into the agent's terminal as its next prompt.
+    const sid = session_id.replace(/^orca_session_id:/, '');
+    if (sid.startsWith('term_')) o.handle = sid; else o.uuid = sid;
+    const ps = await orcaExec(h, ['worktree', 'ps', '--limit', '1000']);
+    if (!ps.ok) return fail(`Orca: ${orcaSaid(ps)}`);
+    const hit = orcaAgent(ps.r, o);
+    if (!hit) return fail(`no open Orca terminal runs ${session_id}: it was closed, or its workspace is asleep. Reopen it in Orca (\`orca agent show ${o.uuid ? `orca_session_id:${o.uuid}` : session_id}\` says where), then continue`);
+    Object.assign(o, { handle: hit.a.address, paneKey: hit.a.paneKey, uuid: hit.a.orcaSessionId ?? o.uuid, agent: hit.a.agentType, state: hit.a.state, worktree: { path: hit.w.path, branch: hit.w.branch } });
+    baseline = { updatedAt: hit.a.updatedAt, state: hit.a.state };
+    o.toolSeen = orcaTool(hit.a); // the last turn's, not news
+    if (model) job.notes.push(`model "${model}" ignored: a follow-up goes to the same agent with the model it runs`);
+    if (orcaPath(hit.w.path) !== orcaPath(cwd)) job.notes.push(`this agent runs in ${hit.w.path}, not in cwd`);
+    if (hit.a.state === 'working') job.notes.push('the agent was still working: the task went in as input to its running turn (the agent may queue it)');
+    for (const j of jobs.values()) if (j !== job && j.status === 'running' && j.runner === 'orca' && (j.orca.handle === o.handle || (o.uuid && j.orca.uuid === o.uuid))) { clearTimeout(j.timer); finish(j, 'cancelled', `superseded by ${job.id}, which continues the same agent`); }
+    const s = await orcaExec(h, ['terminal', 'send', '--terminal', o.handle, '--text', task, '--enter', '--wait-submit', '10']);
+    if (!s.ok) return fail(`Orca could not send the task to ${o.handle}: ${orcaSaid(s)}`);
+  } else {
+    // model: "agent/model" picks the agent too (one of `orca agent installed`), else a model for the configured agent
+    let mdl = h.model;
+    const installed = (await orcaExec(h, ['agent', 'installed'])).r?.agents ?? [];
+    if (model) { const i = model.indexOf('/'); if (i > 0 && installed.some((x) => x.id === model.slice(0, i))) { o.agent = model.slice(0, i); mdl = model.slice(i + 1); } else mdl = model; }
+    o.agent ??= installed.find((x) => x.default)?.id ?? 'claude';
+    if (installed.length && !installed.some((x) => x.id === o.agent)) return fail(`Orca has no agent "${o.agent}" here; installed: ${installed.map((x) => x.id).join(', ')}`);
+    const f = await orcaWorkspace(h, cwd, job);
+    if (f.error) return fail(f.error);
+    if (orcaPath(f.ws.path) !== orcaPath(cwd)) job.notes.push(`cwd is inside the Orca workspace ${f.ws.path}: the agent starts there`);
+    const flags = ['--agent', o.agent, '--surface', 'terminal', '--prompt', task, ...(mdl ? ['--model', mdl] : []), ...(mdl && h.effort ? ['--effort', h.effort] : [])];
+    if (h.effort && !mdl) job.notes.push(`effort "${h.effort}" not passed: Orca takes --effort only with --model`);
+    let r;
+    if (h.worktree) {
+      const slug = task.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 24).replace(/-+$/, '') || 'task';
+      r = await orcaExec(h, ['worktree', 'create', '--name', `cw-${slug}-${Date.now().toString(36).slice(-5)}`, '--repo', `id:${f.ws.repoId}`, '--no-parent', ...(h.baseBranch ? ['--base-branch', h.baseBranch] : []), ...flags], 180000);
+      if (!r.ok) return fail(`Orca could not create a worktree: ${orcaSaid(r)}`);
+      const w = r.r?.worktree ?? {};
+      Object.assign(o, { created: true, worktree: { path: w.path, branch: w.branch } });
+    } else {
+      r = await orcaExec(h, ['agent', 'launch', '--worktree', `id:${f.ws.id}`, ...flags], 120000);
+      if (!r.ok) return fail(`Orca could not launch ${o.agent} in ${f.ws.path}: ${orcaSaid(r)}`);
+      o.worktree = { path: f.ws.path, branch: f.ws.branch };
+    }
+    // The terminal the agent runs in, wherever the result puts it.
+    const dig = (v, k) => { if (!v || typeof v !== 'object') return undefined; if (v[k] != null && typeof v[k] !== 'object') return v[k]; for (const x of Object.values(v)) { const y = dig(x, k); if (y !== undefined) return y; } return undefined; };
+    o.handle = dig(r.r?.outcome, 'handle') ?? dig(r.r, 'handle'); o.paneKey = dig(r.r?.outcome, 'paneKey') ?? dig(r.r, 'paneKey');
+    const kind = dig(r.r?.outcome, 'kind');
+    if (!o.handle && !o.paneKey) return fail(`Orca started ${o.agent}${o.created ? ` in the new worktree ${o.worktree.path}` : ''}, but its result names no terminal: ${JSON.stringify(r.r).slice(0, 400)}`);
+    if (kind && kind !== 'terminal') job.notes.push(`Orca opened the agent as a ${kind}, not a terminal`);
+    o.model = mdl ?? null;
+  }
+  job.model = `${o.agent}${o.model ? ` / ${o.model}${h.effort ? `, effort ${h.effort}` : ''}` : session_id ? ' (with the model it was started with)' : ' (its own default model)'}`;
+  const setSession = () => {
+    const id = o.uuid ? `orca_session_id:${o.uuid}` : o.handle;
+    if (!id || id === job.sessionId) return;
+    job.sessionId = id;
+    rememberSession(id, name, 'orca');
+    if (o.handle && id !== o.handle) rememberSession(o.handle, name, 'orca');
+  };
+  setSession();
+  job.cancel = async () => {
+    const r = o.handle ? await orcaExec(h, ['terminal', 'send', '--terminal', o.handle, '--interrupt']) : { ok: false, code: -1, out: '', err: 'no terminal known yet', j: null };
+    if (!r.ok) job.errors.push(`could not interrupt the agent (${orcaSaid(r)}): it may still be running; stop it in Orca`);
+    else job.notes.push(`sent an interrupt to ${o.handle}`);
+  };
+  // The turn this job waits for has started once Orca reports it (or the agent's record changed
+  // since the follow-up went in); it is over when the agent is done again, and its transcript has
+  // the task as a user entry, then the reply.
+  let started = !baseline, lost = 0, gone = 0, shown = 0, anchored = false;
+  const tick = async () => {
+    if (job.status !== 'running') return;
+    const ps = await orcaExec(h, ['worktree', 'ps', '--limit', '1000']);
+    if (job.status !== 'running') return;
+    const hit = ps.ok ? orcaAgent(ps.r, o) : null;
+    if (!ps.ok) { if (++lost >= 8) return finish(job, 'failed', `lost the Orca runtime: ${orcaSaid(ps)}`); }
+    else if (!hit) { if (++gone >= (o.uuid ? 10 : 90)) return finish(job, 'failed', o.uuid ? 'the agent\'s terminal is no longer open in Orca (closed, or its workspace went to sleep)' : 'the agent never reported to Orca: check its terminal in Orca'); }
+    else {
+      lost = gone = 0;
+      const a = hit.a;
+      Object.assign(o, { handle: a.address ?? o.handle, paneKey: a.paneKey ?? o.paneKey, uuid: a.orcaSessionId ?? o.uuid, state: a.state ?? o.state });
+      setSession();
+      if (!started && (a.state !== 'done' || a.updatedAt !== baseline.updatedAt)) started = true;
+      // The tool it is running now, with its input (the transcript names tools only): shown as it changes.
+      const tool = started && a.state === 'working' ? orcaTool(a) : null;
+      if (tool && tool !== o.toolSeen) { o.toolSeen = tool; flushText(job); emit(job, `  now running ${tool}`); }
+      o.tool = tool;
+      // The transcript: entries after the task's own user entry are this turn's.
+      let turn = null, tstate = null;
+      if (o.uuid) {
+        const rd = await orcaExec(h, ['agent', 'read', `orca_session_id:${o.uuid}`, '--limit', '100']);
+        if (job.status !== 'running') return;
+        const es = rd.r?.entries ?? [];
+        tstate = rd.r?.state ?? null;
+        let i = es.length - 1;
+        while (i >= 0 && !(es[i].role === 'user' && sameText(es[i].text, task))) i--;
+        if (i >= 0) { anchored = true; turn = es.slice(i + 1); }
+      }
+      const waiting = a.state === 'waiting' || a.state === 'blocked';
+      // Done with no user entry matching the task (the agent recorded it differently): after a few
+      // polls, settle for the last reply Orca lists.
+      const unanchored = started && a.state === 'done' && o.uuid && !anchored ? ++o.unanchored : (o.unanchored = 0);
+      const done = started && a.state === 'done' && (!o.uuid || (anchored && tstate !== 'working') || unanchored >= 5);
+      if (done && !anchored && o.uuid) job.notes.push('the transcript has no entry matching the task, so the result is the last reply Orca lists for the agent');
+      if (turn) {
+        for (const end = done || waiting ? turn.length : turn.length - 1; shown < end; shown++) {
+          const e = turn[shown];
+          for (const t of e.tools ?? []) noteCall(job, t.name ?? 'tool', t.input && typeof t.input === 'object' ? t.input : {});
+          if (e.role === 'assistant' && e.text?.trim()) { job.lastText = e.text.trim(); for (const l of job.lastText.split('\n')) if (l.trim()) emit(job, `» ${l.trimEnd()}`); }
+        }
+      }
+      if (waiting && !o.asked) {
+        // A question or an approval: what the terminal shows, for whoever answers it.
+        o.asked = true;
+        const sc = await orcaExec(h, ['terminal', 'read', '--terminal', o.handle, '--screen', '--limit', '40']);
+        o.screen = (sc.r?.terminal?.tail ?? []).map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-15);
+        flushText(job);
+        emit(job, `Orca: the agent is ${a.state}, waiting for an answer or approval in its terminal`);
+        job.attention = true;
+        for (const fn of job.wake) fn();
+      } else if (!waiting && o.asked) { o.asked = false; o.screen = null; }
+      if (done) {
+        const mine = (turn ?? []).filter((e) => e.role === 'assistant' && e.text?.trim());
+        job.final = mine.length ? mine[mine.length - 1].text.trim() : (o.uuid && anchored ? null : a.lastAssistantMessage?.trim() || null);
+        if (a.interrupted) finish(job, 'failed', 'the turn was interrupted in Orca: treat the task as unfinished');
+        else if (job.final) finish(job, 'completed');
+        else finish(job, 'failed', 'the agent\'s turn ended without a message: treat the task as unfinished');
+        return;
+      }
+    }
+    job.timer = setTimeout(tick, h.environment ? 4000 : 2000);
+  };
+  job.timer = setTimeout(tick, 1500);
+  return job;
+}
+
 // ---------------------------------------------------------------- job control
 async function stopJob(job, why) {
   if (job.status !== 'running') return;
@@ -1150,7 +1368,7 @@ async function stopJob(job, why) {
 
 // Waits until the job ends, the time is up, or an approval request arrives that no report has
 // shown yet (so a held approval comes back at once, and a known one does not spin the caller).
-const unreported = (job) => [...job.pending.values()].some((a) => !a.reported);
+const unreported = (job) => job.attention || [...job.pending.values()].some((a) => !a.reported);
 function waitFor(job, seconds, onActivity) {
   if (job.status !== 'running' || unreported(job)) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1165,10 +1383,12 @@ function waitFor(job, seconds, onActivity) {
 
 function report(job) {
   const secs = Math.round(((job.endedAt || Date.now()) - job.startedAt) / 1000);
-  const cursor = job.runner === 'cursor', codex = job.runner === 'codex', acp = job.runner === 'acp', t3 = job.runner === 't3';
-  const dsh = !cursor && !codex && !t3 && (!acp || job.harnessType === 'dsh');
-  const who = cursor ? 'Cursor' : codex ? 'Codex' : dsh ? 'DeepSeek' : t3 ? 'T3' : job.harness;
-  const where = t3 ? `T3 Code on ${job.t3.host}: a thread there${job.t3.link ? ` (${job.t3.link})` : ''}; its agent messages are polled, tool calls are not shown (continue with worker_run session_id)`
+  const cursor = job.runner === 'cursor', codex = job.runner === 'codex', acp = job.runner === 'acp', t3 = job.runner === 't3', orca = job.runner === 'orca';
+  const dsh = !cursor && !codex && !t3 && !orca && (!acp || job.harnessType === 'dsh');
+  const who = cursor ? 'Cursor' : codex ? 'Codex' : dsh ? 'DeepSeek' : t3 ? 'T3' : orca ? `Orca (${job.orca.agent ?? 'agent'})` : job.harness;
+  job.attention = false;
+  const where = orca ? `${job.orca.host}: ${job.orca.agent ?? 'the agent'} in terminal ${job.orca.handle ?? '(not known yet)'}${job.orca.worktree?.path ? ` in ${job.orca.worktree.path}` : ''}; its transcript and state are polled (continue with worker_run session_id)`
+    : t3 ? `T3 Code on ${job.t3.host}: a thread there${job.t3.link ? ` (${job.t3.link})` : ''}; its agent messages are polled, tool calls are not shown (continue with worker_run session_id)`
     : cursor ? 'Cursor CLI, headless (continue the chat with worker_run session_id)'
     : codex ? 'Codex app-server, streamed (continue the thread with worker_run session_id)'
       : acp ? `ACP, streamed from a long-lived ${dsh ? 'dsh' : job.harness} agent process (continue with worker_run session_id)`
@@ -1176,10 +1396,11 @@ function report(job) {
           : `headless (the session appears under 未分组 in ${webUi}, not live)`;
   const lines = [
     `status: ${job.status}${job.exitCode != null ? ` (exit ${job.exitCode})` : ''}, ${secs}s`,
-    `engine: ${dsh ? 'DeepSeek (dsh)' : acp ? `${job.harness} (ACP)` : t3 ? `${job.harness} (T3 Code)` : who}${job.routing ? ` (${job.routing})` : ''}`,
+    `engine: ${dsh ? 'DeepSeek (dsh)' : acp ? `${job.harness} (ACP)` : t3 ? `${job.harness} (T3 Code)` : orca ? `${job.harness} (Orca, ${job.orca.agent ?? 'agent'})` : who}${job.routing ? ` (${job.routing})` : ''}`,
     `job: ${job.id} | session: ${job.sessionId || '(not yet)'} | cwd: ${job.cwd}`,
     `runner: ${where}`,
-    `permission: ${t3 ? `T3 runtime mode ${job.t3.mode ?? '(not known yet)'}: T3 decides what runs; a request it raises is answered in T3, not with worker_approve`
+    `permission: ${orca ? 'the agent runs with the permissions Orca starts it with (its own settings there); a question or approval it raises is answered in Orca or its mobile app, or with a worker_run follow-up (session_id), not with worker_approve'
+      : t3 ? `T3 runtime mode ${job.t3.mode ?? '(not known yet)'}: T3 decides what runs; a request it raises is answered in T3, not with worker_approve`
       : cursor ? 'Cursor auto-review: safe tool calls run, the rest are refused (listed under BLOCKED)'
       : codex ? job.permission ?? '(not set yet)'
         : acp ? (dsh ? 'dsh acp profile: workspace-write sandbox; a call that needs approval returns as APPROVAL NEEDED (no reviewer model on this runner)'
@@ -1187,7 +1408,17 @@ function report(job) {
             : `${job.harness}'s own settings; its permission requests return as APPROVAL NEEDED`)
           : job.runner === 'web' ? job.permission ?? '(not set yet)' : 'headless default (Auto review needs the web instance)'}`,
   ];
-  if (t3) {
+  if (orca) {
+    const o = job.orca;
+    if (job.model) lines.push(`model: ${job.model}`);
+    if (o.state) lines.push(`agent state: ${o.state}${o.tool && job.status === 'running' ? ` (now: ${o.tool})` : ''}`);
+    if (o.created) lines.push(`WORKTREE: the agent works in a new Orca worktree, ${o.worktree.path ?? '(path not reported)'} on branch ${String(o.worktree.branch ?? '(not reported)').replace(/^refs\/heads\//, '')}; its changes are there, not in cwd`);
+    for (const n of job.notes) lines.push(`note: ${n}`);
+    if (o.asked && job.status === 'running') {
+      lines.push(`WAITING FOR THE USER: the agent is ${o.state}, asking a question or for approval. Answer it in Orca (or its mobile app), or send the answer with worker_run(session_id "${job.sessionId}", task "<answer>"). Its terminal shows:`);
+      lines.push(...(o.screen ?? []).map((l) => '  | ' + l.slice(0, 200)));
+    }
+  } else if (t3) {
     if (job.model) lines.push(`model: ${job.model}`);
     for (const n of job.notes) lines.push(`note: ${n}`);
     if (job.t3.pending) lines.push(`WAITING FOR THE USER: T3 has ${job.t3.pending} pending request(s) on this thread; answer in T3${job.t3.link ? ` (${job.t3.link})` : ''}`);
@@ -1244,7 +1475,7 @@ function report(job) {
 // The harnesses usable on this host, as the tool descriptions list them.
 function engineList() {
   return Object.entries(harnesses()).filter(([, h]) => !harnessMissing(h)).map(([name, h]) => {
-    const kind = h.type === 't3' ? `T3 Code thread${h.ssh ? ` on ${h.ssh}` : ''}${h.provider ? `, provider ${h.provider}` : ''}` : h.type === 'cursor' ? 'Cursor CLI' : h.type === 'codex' ? 'Codex, streamed' : h.type === 'dsh' ? 'DeepSeek Harness, streamed' : 'ACP agent, streamed';
+    const kind = h.type === 'orca' ? `Orca ${h.agent ?? 'default'} agent${h.environment ? ` on ${h.environment}` : ''}${h.worktree ? ', in a new worktree' : ''}` : h.type === 't3' ? `T3 Code thread${h.ssh ? ` on ${h.ssh}` : ''}${h.provider ? `, provider ${h.provider}` : ''}` : h.type === 'cursor' ? 'Cursor CLI' : h.type === 'codex' ? 'Codex, streamed' : h.type === 'dsh' ? 'DeepSeek Harness, streamed' : 'ACP agent, streamed';
     return `${name} (${kind}${h.model ? `, model ${h.model}` : ''})`;
   });
 }
@@ -1261,7 +1492,7 @@ const tools = () => [
       + 'Cursor runs with its auto-review: safe tool calls run, the rest are refused and listed under BLOCKED (run one yourself only if the task needs it and the user agrees). '
       + 'DeepSeek runs in the machine\'s dsh web instance when one is up (live in that web UI), otherwise headless; web sessions use dsh\'s Auto review at maximum reasoning effort, '
       + 'and when its reviewer rejects a call, DeepSeek pauses and this returns at once with APPROVAL NEEDED (the command, the reviewer\'s reason, an approval_id): answer it with worker_approve. '
-      + 'Waits up to wait_seconds; if still running, returns a job_id for worker_wait. Pass session_id to continue an earlier session (a Cursor chat id, or a dsh session-… id).',
+      + 'Waits up to wait_seconds; if still running, returns a job_id for worker_wait. Pass session_id to continue an earlier session (a Cursor chat id, a dsh session-… id, or an Orca orca_session_id:… id).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1403,6 +1634,7 @@ async function callTool(name, args, progress, bind) {
     // A session continues on the harness that owns it: recorded when it was started, else told
     // from the id (dsh web/headless ids start with "session-", OpenCode's with "ses_").
     const owner = args.session_id && (readSessions()[args.session_id]?.harness
+      ?? (/^(orca_session_id:|term_)/.test(args.session_id) ? Object.keys(hs).find((k) => hs[k].type === 'orca') : null)
       ?? (args.session_id.startsWith('session-') ? 'deepseek' : args.session_id.startsWith('ses_') ? 'opencode' : 'cursor'));
     const fallback = process.env.CLAUDE_WORKERS_ENGINE || loadConfig().default || 'auto';
     const want = args.engine || owner || fallback;
@@ -1410,7 +1642,9 @@ async function callTool(name, args, progress, bind) {
     const h = hs[want];
     const bad = h?.type === 't3' && h.ssh
       ? (typeof args.cwd === 'string' && /^(\/|~\/)/.test(args.cwd) ? null : `cwd must be an absolute path on ${h.ssh} (the T3 host)`)
-      : checkCwd(args.cwd);
+      : h?.type === 'orca' && h.environment
+        ? (typeof args.cwd === 'string' && /^(\/|[a-z]:[\\/])/i.test(args.cwd) ? null : `cwd must be an absolute path on the Orca server ${h.environment}`)
+        : checkCwd(args.cwd);
     if (bad) return text(bad, true);
     const why = args.engine ? `${want} as asked` : owner ? `continuing a ${owner} session` : `the default engine is ${want}`;
     let job;
@@ -1419,6 +1653,7 @@ async function callTool(name, args, progress, bind) {
       if (missing) return text(`${want} cannot take this task: ${missing}`, true);
       job = h.type === 'dsh' ? await startDeepseekJob(args, why, h)
         : h.type === 't3' ? await startT3Job(want, h, args, why)
+        : h.type === 'orca' ? await startOrcaJob(want, h, args, why)
         : h.type === 'codex' ? await startCodexJob(want, h, args, why)
           : await startAcpJob(want, h, args, why);
     } else {

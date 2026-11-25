@@ -16,7 +16,8 @@ Claude ──MCP──> claude-workers ──ACP───────> dsh --pro
                         ├─ACP──────────────> your own agent
                         ├─app-server───────> codex app-server    (your Codex login; usage and credits)
                         ├─CLI──────────────> Cursor `agent -p`
-                        └─CLI (or SSH)─────> t3 thread           (a T3 Code server: the task becomes a thread there)
+                        ├─CLI (or SSH)─────> t3 thread           (a T3 Code server: the task becomes a thread there)
+                        └─CLI──────────────> orca agent / terminal (an agent in an Orca app terminal: claude, codex, ...)
 ```
 
 ## What you get
@@ -107,6 +108,13 @@ overrides their fields. See [config.example.json](plugins/claude-workers/config.
 - `t3` type: `ssh` (an ssh host that runs the T3 Code server; omit when it runs on this host), `provider` and
   `model` (T3's provider instance id and model slug), `command` (path to `t3`), `baseDir`,
   `addProject` (`false` to refuse adding `cwd` to T3 as a project when it is not one yet).
+- `orca` type: `agent` (an Orca agent id: `claude`, `codex`, `opencode`, `cursor`, `antigravity`, ...;
+  default: Orca's default agent), `model` and `effort` (passed to Orca as `--model` / `--effort`;
+  effort only goes with a model), `worktree` (`true`: each task gets a fresh Orca worktree instead
+  of running in `cwd`; default `false`), `baseBranch` (for those worktrees), `environment` (a saved
+  paired Orca server), `command` (path to `orca`), `addProject` (`false` to refuse registering `cwd`
+  as an Orca repo), `kind` (`git` | `folder` for that registration), `open` (`false`: do not launch
+  the Orca app when its runtime is not reachable).
 - `webUi`: the address where you open your dsh web instance, shown in reports of the web runner.
 
 A model name is matched against what the harness offers (`soclaas/x-test-2` matches dsh's
@@ -153,6 +161,35 @@ host; `model` may be given as `provider/model` (for example `claudeAgent/claude-
   raises are answered in T3; `worker_approve` does not apply. `worker_cancel` stops watching, but
   the CLI cannot interrupt the thread.
 - Queues, forks, child agents and the rest of T3's orchestration stay in T3's own MCP server and UI.
+
+### Orca
+
+An `orca` harness hands the task to an agent that the [Orca](https://github.com/stablyai/orca) desktop
+app runs in one of its terminals, through Orca's CLI: `worker_run(engine: "orca")` starts it with
+`orca agent launch`, follows it with `orca worktree ps` (state, current tool) and `orca agent read`
+(transcript), continues it with `orca terminal send`, and `worker_cancel` interrupts it. The agent is
+visible, and can be steered, in Orca and its mobile app.
+
+- Where it runs: by default in the existing checkout at `cwd`, so its changes are there for review.
+  When `cwd` is not an Orca workspace yet it is registered as an Orca repo (the result says so); a
+  `cwd` inside a git checkout Orca knows runs in that checkout. With `"worktree": true` each task
+  gets a new Orca worktree (`orca worktree create`) and branch instead, and the result names both:
+  the changes are there, not in `cwd`.
+- `model` may be given as `agent/model` (for example `claude/claude-sonnet-5-5` or
+  `opencode/soclaas/x-test-2`) to pick the agent too; the prefix counts as an agent only when Orca
+  lists it in `orca agent installed`. A follow-up keeps the agent's model.
+- The session id is the agent's Orca session id (`orca_session_id:<uuid>`), which survives the
+  terminal and an app restart; a terminal handle (`term_...`) is accepted too. A follow-up needs
+  the agent's terminal to be open in Orca.
+- Progress lists the agent's replies, the tools it ran (by name, from the transcript) and, while it
+  works, the tool it is running with its input (from `orca worktree ps`).
+- The agent runs with the permissions Orca gives it (often no approvals at all). When it waits for
+  an answer or an approval, the result says so with what its terminal shows; answer it in Orca or
+  its mobile app, or with `worker_run(session_id, task: "<answer>")`. `worker_approve` does not apply.
+- `environment` passes `--environment <name>` to every `orca` command, so the agent runs on that
+  paired Orca server and `cwd` is a path there. This is a thin pass-through and has not been tested
+  against a paired server.
+- The prompt goes on the `orca` command line, so on Windows a task is limited to about 30,000 characters.
 
 ## Caveats
 
